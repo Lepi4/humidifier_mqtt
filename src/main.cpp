@@ -15,6 +15,9 @@
 #include <Update.h>
 
 #include <driver/gpio.h>
+#include <esp_idf_version.h>
+#include <esp_system.h>
+#include <esp_task_wdt.h>
 
 #ifndef HUM_DEVICE_NAME
 #define HUM_DEVICE_NAME "humidifier-esp32"
@@ -42,6 +45,12 @@ static constexpr uint16_t DNS_PORT = 53;
 static constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
 static constexpr uint32_t MQTT_RECONNECT_MIN_MS = 1000;
 static constexpr uint32_t MQTT_RECONNECT_MAX_MS = 30000;
+static constexpr uint32_t MQTT_TCP_CONNECT_TIMEOUT_MS = 3000;
+static constexpr uint32_t MQTT_SOCKET_TIMEOUT_SEC = 3;
+static constexpr uint16_t MQTT_KEEPALIVE_SEC = 15;
+static constexpr uint32_t MQTT_WIFI_CYCLE_MS = 180000U;
+static constexpr uint32_t WIFI_REBOOT_OFFLINE_MS = 600000U;
+static constexpr uint32_t WDT_TIMEOUT_SEC = 45;
 
 static constexpr uint32_t DEFAULT_HUMIDITY_MIN_INTERVAL_MS = 5U * 60U * 1000U; // 5 minutes
 static constexpr float DEFAULT_HYSTERESIS = 2.0f;
@@ -61,6 +70,12 @@ struct AppConfig {
   uint16_t mqttPort = 1883;
   char mqttUser[65] = {0};
   char mqttPass[65] = {0};
+
+  bool humMqttEnabled = false;
+  char humMqttHost[65] = {0};
+  uint16_t humMqttPort = 1883;
+  char humMqttUser[65] = {0};
+  char humMqttPass[65] = {0};
 
   char baseTopic[129] = {0};
   char topicHumidityIn[129] = {0};
@@ -145,8 +160,28 @@ static DNSServer dns;
 static WiFiClient wifiClient;
 static PubSubClient mqtt(wifiClient);
 
+static WiFiClient humWifiClient;
+static PubSubClient humMqtt(humWifiClient);
+
 static bool captivePortalActive = false;
 static bool otaActive = false;
+static bool otaInProgress = false;
+static bool httpHandlersRegistered = false;
+
+static volatile bool evWifiGotIp = false;
+static volatile bool evWifiLostIp = false;
+static volatile bool evWifiDisconnected = false;
+static volatile uint8_t evWifiDisconnectReason = 0;
+static uint8_t lastWifiReason = 0;
+
+static bool wifiDown = false;
+static uint32_t wifiDownSinceMs = 0;
+static uint32_t lastWifiRecoverMs = 0;
+static uint8_t wifiRecoverAttempts = 0;
+static bool netServicesNeedRestart = false;
+static IPAddress lastKnownIp(0, 0, 0, 0);
+static uint32_t lastWebActivityMs = 0;
+static uint32_t lastMqttWifiCycleMs = 0;
 
 #ifndef HUM_OTA_PASSWORD
 #define HUM_OTA_PASSWORD ""
@@ -164,10 +199,15 @@ static uint32_t lastHumiditySeenMs = 0;
 static uint8_t humiditySamplesSinceMqttConnect = 0;
 
 static uint32_t lastMqttAttemptMs = 0;
+static bool mqttAttemptedOnce = false;
 static uint32_t mqttBackoffMs = MQTT_RECONNECT_MIN_MS;
 static uint32_t lastStatePublishMs = 0;
 
-static String lastAutomationReason;
+static uint32_t humLastMqttAttemptMs = 0;
+static bool humMqttAttemptedOnce = false;
+static uint32_t humMqttBackoffMs = MQTT_RECONNECT_MIN_MS;
+
+static const char *lastAutomationReason = nullptr;
 
 // Arduino-ESP32 calls initVariant() before setup().
 // Use it to drive the relay GPIO to a safe state as early as possible.
@@ -185,8 +225,75 @@ extern "C" void initVariant() {
   gpio_set_level(gpio, level ? 1 : 0);
 }
 
+static bool mqttDisconnected = false;
 static uint32_t mqttDisconnectedSinceMs = 0;
+static bool humMqttDisconnected = false;
+static uint32_t humMqttDisconnectedSinceMs = 0;
 static uint32_t lastHangActionMs = 0;
+
+static bool useSeparateHumMqtt() {
+  return config.humMqttEnabled && strlen(config.humMqttHost) > 0 && strlen(config.topicHumidityIn) > 0;
+}
+
+static bool isHumiditySourceConnected() {
+  return useSeparateHumMqtt() ? humMqtt.connected() : mqtt.connected();
+}
+
+static void wdtInit() {
+#if ESP_IDF_VERSION_MAJOR >= 5
+  esp_task_wdt_config_t cfg = {};
+  cfg.timeout_ms = WDT_TIMEOUT_SEC * 1000U;
+  cfg.idle_core_mask = 0;
+  cfg.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&cfg) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_init(&cfg);
+  }
+#else
+  esp_task_wdt_init(WDT_TIMEOUT_SEC, true);
+#endif
+  esp_task_wdt_add(NULL);
+}
+
+static inline void wdtReset() {
+  esp_task_wdt_reset();
+}
+
+static const char *resetReasonStr(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON: return "POWERON";
+    case ESP_RST_EXT: return "EXT";
+    case ESP_RST_SW: return "SW";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INT_WDT";
+    case ESP_RST_TASK_WDT: return "TASK_WDT";
+    case ESP_RST_WDT: return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SDIO: return "SDIO";
+    default: return "UNKNOWN";
+  }
+}
+
+static bool isWifiReady() {
+  return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
+}
+
+static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      evWifiGotIp = true;
+      break;
+    case ARDUINO_EVENT_WIFI_STA_LOST_IP:
+      evWifiLostIp = true;
+      break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      evWifiDisconnectReason = info.wifi_sta_disconnected.reason;
+      evWifiDisconnected = true;
+      break;
+    default:
+      break;
+  }
+}
 
 static String deviceId() {
   uint64_t mac = ESP.getEfuseMac();
@@ -195,7 +302,17 @@ static String deviceId() {
   return String(buf);
 }
 
-static void setupOta() {
+static void relayWrite(bool on);
+static void mqttHardDisconnect();
+
+static void stopOta() {
+  if (!otaActive) return;
+  ArduinoOTA.end();
+  otaActive = false;
+}
+
+static void setupOta(bool forceRestart = false) {
+  if (forceRestart) stopOta();
   if (otaActive) return;
 
   const String host = deviceId();
@@ -205,12 +322,19 @@ static void setupOta() {
   if (OTA_PASSWORD[0] != '\0') ArduinoOTA.setPassword(OTA_PASSWORD);
 
   ArduinoOTA.onStart([]() {
+    otaInProgress = true;
+    relayWrite(false);
+    mqttHardDisconnect();
+    wdtReset();
     logWriteLine(LOG_INFO, "[OTA] Start");
   });
   ArduinoOTA.onEnd([]() {
+    otaInProgress = false;
+    wdtReset();
     logWriteLine(LOG_INFO, "[OTA] End");
   });
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    wdtReset();
     if (total == 0) return;
     const unsigned int pct = (progress * 100U) / total;
     static unsigned int lastPct = 101;
@@ -220,6 +344,8 @@ static void setupOta() {
     }
   });
   ArduinoOTA.onError([](ota_error_t error) {
+    otaInProgress = false;
+    wdtReset();
     logf(LOG_ERROR, "[OTA] Error: %u", (unsigned)error);
   });
 
@@ -272,6 +398,11 @@ static void saveConfig() {
   prefs.putUShort("mqttPort", config.mqttPort);
   prefs.putString("mqttUser", config.mqttUser);
   prefs.putString("mqttPass", config.mqttPass);
+  prefs.putBool("humMqttEn", config.humMqttEnabled);
+  prefs.putString("humMqttH", config.humMqttHost);
+  prefs.putUShort("humMqttP", config.humMqttPort);
+  prefs.putString("humMqttU", config.humMqttUser);
+  prefs.putString("humMqttPw", config.humMqttPass);
   prefs.putString("baseTopic", config.baseTopic);
   prefs.putString("tHumIn", config.topicHumidityIn);
   prefs.putString("tSetIn", config.topicSetpointIn);
@@ -304,6 +435,12 @@ static void loadConfig() {
   uint16_t mqttPort = prefs.getUShort("mqttPort", 1883);
   String mqttUser = prefs.getString("mqttUser", "");
   String mqttPass = prefs.getString("mqttPass", "");
+
+  bool humMqttEn = prefs.getBool("humMqttEn", false);
+  String humMqttHost = prefs.getString("humMqttH", "");
+  uint16_t humMqttPort = prefs.getUShort("humMqttP", 1883);
+  String humMqttUser = prefs.getString("humMqttU", "");
+  String humMqttPass = prefs.getString("humMqttPw", "");
 
   String baseTopic = prefs.getString("baseTopic", ("humidifier/" + deviceId()).c_str());
   String baseForDefaults = baseTopic;
@@ -342,6 +479,12 @@ static void loadConfig() {
   strncpy(config.mqttUser, mqttUser.c_str(), sizeof(config.mqttUser) - 1);
   strncpy(config.mqttPass, mqttPass.c_str(), sizeof(config.mqttPass) - 1);
 
+  config.humMqttEnabled = humMqttEn;
+  snprintf(config.humMqttHost, sizeof(config.humMqttHost), "%s", humMqttHost.c_str());
+  config.humMqttPort = (humMqttPort == 0) ? 1883 : humMqttPort;
+  snprintf(config.humMqttUser, sizeof(config.humMqttUser), "%s", humMqttUser.c_str());
+  snprintf(config.humMqttPass, sizeof(config.humMqttPass), "%s", humMqttPass.c_str());
+
   strncpy(config.baseTopic, baseTopic.c_str(), sizeof(config.baseTopic) - 1);
   strncpy(config.topicHumidityIn, tHumIn.c_str(), sizeof(config.topicHumidityIn) - 1);
   strncpy(config.topicSetpointIn, tSetIn.c_str(), sizeof(config.topicSetpointIn) - 1);
@@ -374,8 +517,12 @@ static void saveRuntimeState() {
 
 static void mqttPublishState(bool force);
 
-static String automationReason() {
-  if (!mqtt.connected()) return "mqtt_disconnected";
+static const char *automationReason() {
+  if (useSeparateHumMqtt()) {
+    if (!humMqtt.connected()) return "hum_mqtt_disconnected";
+  } else {
+    if (!mqtt.connected()) return "mqtt_disconnected";
+  }
   if (!systemEnabled) return "disabled";
   if (isnan(currentHumidity)) return "no_humidity";
   if (humiditySamplesSinceMqttConnect < 2) return "waiting_samples";
@@ -427,7 +574,7 @@ static String configPage(const String &notice = "") {
   String apMode = (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) ? "AP" : "STA";
 
   String page;
-  page.reserve(4000);
+  page.reserve(4800);
   page += "<!doctype html><html><head><meta charset='utf-8'>";
   page += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
   page += "<title>Humidifier Setup</title></head><body>";
@@ -457,6 +604,13 @@ static String configPage(const String &notice = "") {
   page += "Port:<br><input name='mqtt_port' type='number' min='1' max='65535' value='" + String(config.mqttPort) + "'><br>";
   page += "User:<br><input name='mqtt_user' maxlength='64' value='" + htmlEscape(String(config.mqttUser)) + "'><br>";
   page += "Password:<br><input name='mqtt_pass' type='password' maxlength='64' value='" + htmlEscape(String(config.mqttPass)) + "'><br>";
+
+  page += "<h3>Humidity MQTT (optional)</h3>";
+  page += String("Use separate MQTT broker for humidity: <input type='checkbox' name='hum_mqtt_en' value='1'") + (config.humMqttEnabled ? " checked" : "") + "><br>";
+  page += "Host:<br><input name='hum_mqtt_host' maxlength='64' value='" + htmlEscape(String(config.humMqttHost)) + "'><br>";
+  page += "Port:<br><input name='hum_mqtt_port' type='number' min='1' max='65535' value='" + String(config.humMqttPort) + "'><br>";
+  page += "User:<br><input name='hum_mqtt_user' maxlength='64' value='" + htmlEscape(String(config.humMqttUser)) + "'><br>";
+  page += "Password:<br><input name='hum_mqtt_pass' type='password' maxlength='64' value='" + htmlEscape(String(config.humMqttPass)) + "'><br>";
 
   page += "<h3>Home Assistant</h3>";
   page += String("Enable MQTT Discovery: <input type='checkbox' name='ha_disc' value='1'") + (config.haDiscoveryEnabled ? " checked" : "") + "><br>";
@@ -513,8 +667,17 @@ static String configPage(const String &notice = "") {
   if (lastHumiditySeenMs > 0) {
     page += "Last humidity seen: <b>" + String((millis() - lastHumiditySeenMs) / 1000U) + "s ago</b><br>";
   }
-  page += "WiFi IP: <b>" + WiFi.localIP().toString() + "</b><br>";
-  page += "MQTT: <b>" + String(mqtt.connected() ? "connected" : "disconnected") + "</b><br>";
+  page += "WiFi IP: <b>" + WiFi.localIP().toString() + "</b> (RSSI: <b>" + String(WiFi.RSSI()) + " dBm</b>)<br>";
+  page += "Last WiFi disconnect reason: <b>" + String((unsigned)lastWifiReason) + "</b><br>";
+  page += "MQTT: <b>" + String(mqtt.connected() ? "connected" : "disconnected") + "</b> (state=" + String(mqtt.state()) + ")<br>";
+  if (useSeparateHumMqtt()) {
+    page += "Humidity MQTT: <b>" + String(humMqtt.connected() ? "connected" : "disconnected") + "</b> (state=" + String(humMqtt.state()) + ", " + htmlEscape(String(config.humMqttHost)) + ":" + String(config.humMqttPort) + ")<br>";
+  } else if (config.humMqttEnabled) {
+    page += "Humidity MQTT: <b>enabled (host/topic empty -&gt; using primary)</b><br>";
+  } else {
+    page += "Humidity MQTT: <b>disabled (using primary)</b><br>";
+  }
+  page += "Uptime: <b>" + String((unsigned long)(millis() / 1000U)) + "s</b> | Free heap: <b>" + String((unsigned long)ESP.getFreeHeap()) + "</b> | Reset: <b>" + String(resetReasonStr(esp_reset_reason())) + "</b><br>";
 
   page += "</body></html>";
   return page;
@@ -532,13 +695,18 @@ static bool httpRequireAuthorized() {
 }
 
 static void httpSetupHandlers() {
+  if (httpHandlersRegistered) return;
+  httpHandlersRegistered = true;
+
   web.on("/", HTTP_GET, []() {
     if (!httpRequireAuthorized()) return;
+    lastWebActivityMs = millis();
     web.send(200, "text/html", configPage());
   });
 
   web.on("/logs", HTTP_GET, []() {
     if (!httpRequireAuthorized()) return;
+    lastWebActivityMs = millis();
 
     bool plain = web.hasArg("plain") && web.arg("plain") == "1";
 
@@ -578,6 +746,7 @@ static void httpSetupHandlers() {
 
   web.on("/control", HTTP_POST, []() {
     if (!httpRequireAuthorized()) return;
+    lastWebActivityMs = millis();
     auto arg = [&](const char *name) -> String {
       return web.hasArg(name) ? web.arg(name) : String("");
     };
@@ -604,13 +773,14 @@ static void httpSetupHandlers() {
     }
 
     if (changed) saveRuntimeState();
-    mqttPublishState(true);
+    if (mqtt.connected()) mqttPublishState(true);
 
     web.send(200, "text/html", configPage(changed ? "Applied." : "No changes."));
   });
 
   web.on("/update", HTTP_GET, []() {
     if (!httpRequireAuthorized()) return;
+    lastWebActivityMs = millis();
     String page;
     page.reserve(1200);
     page += "<!doctype html><html><head><meta charset='utf-8'>";
@@ -618,6 +788,7 @@ static void httpSetupHandlers() {
     page += "<title>Firmware Update</title></head><body>";
     page += "<h2>Firmware Update</h2>";
     page += "<p>Upload <b>firmware.bin</b> built by PlatformIO.</p>";
+    page += "<p>This page performs a local web update. Network OTA is also supported via ArduinoOTA.</p>";
     page += "<form method='POST' action='/update' enctype='multipart/form-data'>";
     page += "<input type='file' name='update' accept='.bin' required><br><br>";
     page += "<button type='submit'>Upload & Flash</button>";
@@ -632,15 +803,26 @@ static void httpSetupHandlers() {
       HTTP_POST,
       []() {
         if (!httpRequireAuthorized()) return;
+        lastWebActivityMs = millis();
+        otaInProgress = false;
+        wdtReset();
         const bool ok = !Update.hasError();
         web.send(200, "text/plain", ok ? "OK\nRebooting..." : "FAIL\n");
         delay(300);
-        if (ok) ESP.restart();
+        if (ok) {
+          relayWrite(false);
+          ESP.restart();
+        }
       },
       []() {
         if (!httpIsAuthorized()) return;
+        lastWebActivityMs = millis();
+        wdtReset();
         HTTPUpload &upload = web.upload();
         if (upload.status == UPLOAD_FILE_START) {
+          otaInProgress = true;
+          relayWrite(false);
+          mqttHardDisconnect();
           logf(LOG_INFO, "[WEB OTA] Start: %s, size=%u", upload.filename.c_str(), (unsigned)upload.totalSize);
           if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
             Update.printError(Serial);
@@ -655,14 +837,17 @@ static void httpSetupHandlers() {
           } else {
             Update.printError(Serial);
           }
+          otaInProgress = false;
         } else if (upload.status == UPLOAD_FILE_ABORTED) {
           Update.end();
+          otaInProgress = false;
           logWriteLine(LOG_WARN, "[WEB OTA] Aborted");
         }
       });
 
   web.on("/save", HTTP_POST, []() {
     if (!httpRequireAuthorized()) return;
+    lastWebActivityMs = millis();
     auto arg = [&](const char *name) -> String {
       return web.hasArg(name) ? web.arg(name) : String("");
     };
@@ -678,6 +863,12 @@ static void httpSetupHandlers() {
     String mqttPort = arg("mqtt_port");
     String mqttUser = arg("mqtt_user");
     String mqttPass = arg("mqtt_pass");
+
+    bool humMqttEn = web.hasArg("hum_mqtt_en");
+    String humMqttHost = arg("hum_mqtt_host");
+    String humMqttPort = arg("hum_mqtt_port");
+    String humMqttUser = arg("hum_mqtt_user");
+    String humMqttPass = arg("hum_mqtt_pass");
 
     String baseTopic = arg("base_topic");
     String tHumIn = arg("t_hum_in");
@@ -699,6 +890,7 @@ static void httpSetupHandlers() {
     wifiSsid.trim();
     webUser.trim();
     mqttHost.trim();
+    humMqttHost.trim();
     baseTopic.trim();
     tHumIn.trim();
     tSetIn.trim();
@@ -738,6 +930,13 @@ static void httpSetupHandlers() {
     strncpy(config.mqttUser, mqttUser.c_str(), sizeof(config.mqttUser) - 1);
     strncpy(config.mqttPass, mqttPass.c_str(), sizeof(config.mqttPass) - 1);
 
+    config.humMqttEnabled = humMqttEn;
+    snprintf(config.humMqttHost, sizeof(config.humMqttHost), "%s", humMqttHost.c_str());
+    uint16_t hmPort = (uint16_t)humMqttPort.toInt();
+    config.humMqttPort = (hmPort == 0) ? 1883 : hmPort;
+    snprintf(config.humMqttUser, sizeof(config.humMqttUser), "%s", humMqttUser.c_str());
+    snprintf(config.humMqttPass, sizeof(config.humMqttPass), "%s", humMqttPass.c_str());
+
     strncpy(config.baseTopic, baseTopic.c_str(), sizeof(config.baseTopic) - 1);
     strncpy(config.topicHumidityIn, tHumIn.c_str(), sizeof(config.topicHumidityIn) - 1);
     strncpy(config.topicSetpointIn, tSetIn.c_str(), sizeof(config.topicSetpointIn) - 1);
@@ -774,6 +973,7 @@ static void httpSetupHandlers() {
 
     web.send(200, "text/html", configPage("Saved. Rebooting..."));
     delay(500);
+    relayWrite(false);
     ESP.restart();
   });
 
@@ -790,9 +990,24 @@ static void httpSetupHandlers() {
   });
 }
 
+static void stopCaptivePortal() {
+  if (!captivePortalActive) return;
+  dns.stop();
+  if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
+    WiFi.softAPdisconnect(true);
+  }
+  captivePortalActive = false;
+}
+
 static void startCaptivePortal() {
-  WiFi.mode(WIFI_AP);
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);
   WiFi.softAP(HUM_DEFAULT_AP_SSID, HUM_DEFAULT_AP_PASS);
+
+  if (strlen(config.wifiSsid) > 0) {
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(config.wifiSsid, config.wifiPass);
+  }
 
   IPAddress apIP = WiFi.softAPIP();
   dns.start(DNS_PORT, "*", apIP);
@@ -805,31 +1020,63 @@ static void startCaptivePortal() {
   logf(LOG_INFO, "[AP] IP: %s", apIP.toString().c_str());
 }
 
+static void webRestart() {
+  httpSetupHandlers();
+  web.stop();
+  web.begin();
+}
+
+static void wifiHardReset() {
+  logWriteLine(LOG_WARN, "[WiFi] Hard resetting WiFi stack");
+  mqttHardDisconnect();
+  stopOta();
+  web.stop();
+  WiFi.disconnect(true, false);
+  WiFi.mode(WIFI_OFF);
+  delay(150);
+  wdtReset();
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  if (strlen(config.wifiSsid) > 0) {
+    WiFi.begin(config.wifiSsid, config.wifiPass);
+  }
+  netServicesNeedRestart = true;
+}
+
 static bool connectWiFiSta() {
   if (strlen(config.wifiSsid) == 0) return false;
 
-  WiFi.mode(WIFI_STA);
+  if (captivePortalActive) {
+    WiFi.mode(WIFI_AP_STA);
+  } else {
+    WiFi.mode(WIFI_STA);
+  }
+  WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
   WiFi.begin(config.wifiSsid, config.wifiPass);
 
   uint32_t start = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - start) < WIFI_CONNECT_TIMEOUT_MS) {
+  while (!isWifiReady() && (uint32_t)(millis() - start) < WIFI_CONNECT_TIMEOUT_MS) {
+    wdtReset();
     delay(200);
   }
 
-  if (WiFi.status() != WL_CONNECTED) {
-    WiFi.disconnect(true);
+  if (!isWifiReady()) {
+    WiFi.disconnect(false, false);
     return false;
   }
 
-  captivePortalActive = false;
+  stopCaptivePortal();
 
   httpSetupHandlers();
   web.begin();
 
-  setupOta();
+  setupOta(false);
+  lastKnownIp = WiFi.localIP();
+  netServicesNeedRestart = false;
 
-  logf(LOG_INFO, "[WiFi] Connected, IP: %s", WiFi.localIP().toString().c_str());
+  logf(LOG_INFO, "[WiFi] Connected, IP: %s (RSSI: %d)", lastKnownIp.toString().c_str(), WiFi.RSSI());
   return true;
 }
 
@@ -873,6 +1120,8 @@ static void mqttPublishDiscovery() {
       jsonEscape(String(HUM_DEVICE_NAME)) + String("\"}");
 
   auto pub = [&](const String &topic, const String &payload) {
+    if (!mqtt.connected()) return;
+    wdtReset();
     if (!mqtt.publish(topic.c_str(), payload.c_str(), true)) {
       logf(LOG_WARN, "[MQTT] Publish failed (len=%u): %s", (unsigned)payload.length(), topic.c_str());
     }
@@ -992,7 +1241,44 @@ static void mqttPublishDiscovery() {
   logf(LOG_INFO, "[MQTT] Discovery published under %s/* for %s", prefix.c_str(), did.c_str());
 }
 
+static void resetHumidityStateAndRelay() {
+  currentHumidity = NAN;
+  lastHumidityAcceptMs = 0;
+  lastHumiditySeenMs = 0;
+  humiditySamplesSinceMqttConnect = 0;
+  if (relayOn) relayWrite(false);
+}
+
+static void primaryMqttHardDisconnect() {
+  if (isWifiReady() && mqtt.connected()) {
+    mqtt.disconnect();
+  }
+  wifiClient.stop();
+  (void)mqtt.connected();
+  if (!useSeparateHumMqtt()) {
+    resetHumidityStateAndRelay();
+  }
+}
+
+static void humMqttHardDisconnect() {
+  if (isWifiReady() && humMqtt.connected()) {
+    humMqtt.disconnect();
+  }
+  humWifiClient.stop();
+  (void)humMqtt.connected();
+  if (useSeparateHumMqtt()) {
+    resetHumidityStateAndRelay();
+  }
+}
+
+static void mqttHardDisconnect() {
+  primaryMqttHardDisconnect();
+  humMqttHardDisconnect();
+  resetHumidityStateAndRelay();
+}
+
 static void mqttPublishState(bool force) {
+  if (!mqtt.connected()) return;
   uint32_t now = millis();
   if (!force && (now - lastStatePublishMs) < 60000U) return;
   lastStatePublishMs = now;
@@ -1007,8 +1293,57 @@ static void mqttPublishState(bool force) {
     mqtt.publish(topicOf("state/humidity_age_ms").c_str(), buf, true);
   }
 
-  String r = automationReason();
-  mqtt.publish(topicOf("state/reason").c_str(), r.c_str(), true);
+  const char *r = automationReason();
+  mqtt.publish(topicOf("state/reason").c_str(), r, true);
+}
+
+static void handleHumidityPayload(const String &p) {
+  uint32_t now = millis();
+
+  // Always count received messages as valid samples for connection stability check
+  if (humiditySamplesSinceMqttConnect < 255) humiditySamplesSinceMqttConnect++;
+
+  // Throttle: accept no more often than configured interval
+  if (config.humidityMinIntervalMs > 0 && lastHumidityAcceptMs > 0 && (now - lastHumidityAcceptMs) < config.humidityMinIntervalMs) {
+    lastHumiditySeenMs = now; // still mark seen, but don't change value
+    if (config.logLevel >= LOG_DEBUG) {
+      logf(LOG_DEBUG, "[HUM] Throttled (%lums < %lums), keep=%.2f", (unsigned long)(now - lastHumidityAcceptMs),
+           (unsigned long)config.humidityMinIntervalMs, isnan(currentHumidity) ? -1.0f : currentHumidity);
+    }
+    return;
+  }
+
+  float v;
+  if (parseFloat(p, v)) {
+    currentHumidity = v;
+    lastHumidityAcceptMs = now;
+    lastHumiditySeenMs = now;
+    if (config.logLevel >= LOG_DEBUG) {
+      logf(LOG_DEBUG, "[HUM] Accepted: %.2f (samples=%u)", currentHumidity, (unsigned)humiditySamplesSinceMqttConnect);
+    }
+    mqttPublishState(true);
+  } else {
+    if (config.logLevel >= LOG_WARN) {
+      logf(LOG_WARN, "[HUM] Parse failed for payload='%s'", p.c_str());
+    }
+  }
+}
+
+static void humMqttCallback(char *topic, byte *payload, unsigned int length) {
+  if (!useSeparateHumMqtt()) return;
+  String t(topic);
+  String p;
+  p.reserve(length);
+  for (unsigned int i = 0; i < length; i++) p += (char)payload[i];
+  p.trim();
+
+  if (config.logLevel >= LOG_DEBUG) {
+    logf(LOG_DEBUG, "[HUM-MQTT] RX topic=%s payload='%s'", t.c_str(), p.c_str());
+  }
+
+  if (strlen(config.topicHumidityIn) > 0 && t == String(config.topicHumidityIn)) {
+    handleHumidityPayload(p);
+  }
 }
 
 static void mqttCallback(char *topic, byte *payload, unsigned int length) {
@@ -1055,55 +1390,56 @@ static void mqttCallback(char *topic, byte *payload, unsigned int length) {
     return;
   }
 
-  if (strlen(config.topicHumidityIn) > 0 && t == String(config.topicHumidityIn)) {
-    uint32_t now = millis();
-
-    // Always count received messages as valid samples for connection stability check
-    if (humiditySamplesSinceMqttConnect < 255) humiditySamplesSinceMqttConnect++;
-
-    // Throttle: accept no more often than configured interval
-    if (config.humidityMinIntervalMs > 0 && lastHumidityAcceptMs > 0 && (now - lastHumidityAcceptMs) < config.humidityMinIntervalMs) {
-      lastHumiditySeenMs = now; // still mark seen, but don't change value
-      if (config.logLevel >= LOG_DEBUG) {
-        logf(LOG_DEBUG, "[HUM] Throttled (%lums < %lums), keep=%.2f", (unsigned long)(now - lastHumidityAcceptMs),
-             (unsigned long)config.humidityMinIntervalMs, isnan(currentHumidity) ? -1.0f : currentHumidity);
-      }
-      return;
-    }
-
-    float v;
-    if (parseFloat(p, v)) {
-      currentHumidity = v;
-      lastHumidityAcceptMs = now;
-      lastHumiditySeenMs = now;
-      if (config.logLevel >= LOG_DEBUG) {
-        logf(LOG_DEBUG, "[HUM] Accepted: %.2f (samples=%u)", currentHumidity, (unsigned)humiditySamplesSinceMqttConnect);
-      }
-      mqttPublishState(true);
-    } else {
-      if (config.logLevel >= LOG_WARN) {
-        logf(LOG_WARN, "[HUM] Parse failed for payload='%s'", p.c_str());
-      }
-    }
+  if (!useSeparateHumMqtt() && strlen(config.topicHumidityIn) > 0 && t == String(config.topicHumidityIn)) {
+    handleHumidityPayload(p);
     return;
   }
 }
 
-static bool mqttConnectIfNeeded() {
+static bool connectTcpWithTimeout(WiFiClient &client, const char *host, uint16_t port) {
+  IPAddress ip;
+  bool tcpOk = false;
+  if (ip.fromString(host)) {
+    tcpOk = client.connect(ip, port, MQTT_TCP_CONNECT_TIMEOUT_MS);
+  } else {
+    tcpOk = client.connect(host, port, MQTT_TCP_CONNECT_TIMEOUT_MS);
+  }
+  wdtReset();
+  if (tcpOk) {
+    client.setNoDelay(true);
+  }
+  return tcpOk;
+}
+
+static bool mqttConnectIfNeeded(bool &attemptedConnect) {
   if (mqtt.connected()) return true;
-  if (strlen(config.mqttHost) == 0) return false;
+  if (!isWifiReady() || otaInProgress || strlen(config.mqttHost) == 0) return false;
 
   uint32_t now = millis();
-  if ((now - lastMqttAttemptMs) < mqttBackoffMs) return false;
+  if (mqttAttemptedOnce && (uint32_t)(now - lastMqttAttemptMs) < mqttBackoffMs) return false;
 
-  lastMqttAttemptMs = now;
+  attemptedConnect = true;
+
+  // Ensure any half-open/zombie socket is closed before connecting.
+  wifiClient.stop();
+  (void)mqtt.connected();
+  wdtReset();
+
+  if (!connectTcpWithTimeout(wifiClient, config.mqttHost, config.mqttPort)) {
+    wifiClient.stop();
+    (void)mqtt.connected();
+    logf(LOG_WARN, "[MQTT] TCP connect failed to %s:%u", config.mqttHost, (unsigned)config.mqttPort);
+    uint32_t nextBackoffMs = mqttBackoffMs * 2U;
+    if (nextBackoffMs > MQTT_RECONNECT_MAX_MS) nextBackoffMs = MQTT_RECONNECT_MAX_MS;
+    mqttBackoffMs = nextBackoffMs;
+    lastMqttAttemptMs = millis();
+    mqttAttemptedOnce = true;
+    return false;
+  }
 
   mqtt.setServer(config.mqttHost, config.mqttPort);
-  mqtt.setCallback(mqttCallback);
-  mqtt.setBufferSize(1024);
 
   String clientId = deviceId();
-
   String willTopic = topicOf("status/online");
 
   bool ok;
@@ -1112,28 +1448,40 @@ static bool mqttConnectIfNeeded() {
   } else {
     ok = mqtt.connect(clientId.c_str(), nullptr, nullptr, willTopic.c_str(), 0, true, "0");
   }
+  wdtReset();
 
   if (!ok) {
+    int st = mqtt.state();
+    wifiClient.stop();
+    (void)mqtt.connected();
+    logf(LOG_WARN, "[MQTT] Connect failed rc=%d", st);
     uint32_t nextBackoffMs = mqttBackoffMs * 2U;
     if (nextBackoffMs > MQTT_RECONNECT_MAX_MS) nextBackoffMs = MQTT_RECONNECT_MAX_MS;
     mqttBackoffMs = nextBackoffMs;
+    lastMqttAttemptMs = millis();
+    mqttAttemptedOnce = true;
     return false;
   }
 
   mqttBackoffMs = MQTT_RECONNECT_MIN_MS;
+  mqttAttemptedOnce = false;
+  mqttDisconnected = false;
 
   // Mark MQTT session as (re)connected; require fresh humidity samples before turning relay ON
-  humiditySamplesSinceMqttConnect = 0;
+  if (!useSeparateHumMqtt()) {
+    humiditySamplesSinceMqttConnect = 0;
+  }
 
   mqtt.publish(willTopic.c_str(), "1", true);
 
   // Subscriptions
-  if (strlen(config.topicHumidityIn) > 0) mqtt.subscribe(config.topicHumidityIn);
+  if (!useSeparateHumMqtt() && strlen(config.topicHumidityIn) > 0) mqtt.subscribe(config.topicHumidityIn);
   if (strlen(config.topicSetpointIn) > 0) mqtt.subscribe(config.topicSetpointIn);
   if (strlen(config.topicEnableIn) > 0) mqtt.subscribe(config.topicEnableIn);
 
-    logf(LOG_INFO, "[MQTT] Connected. sub hum='%s' set='%s' en='%s' humInt=%lus", config.topicHumidityIn, config.topicSetpointIn,
-      config.topicEnableIn, (unsigned long)(config.humidityMinIntervalMs / 1000U));
+  logf(LOG_INFO, "[MQTT] Connected. sub hum='%s' set='%s' en='%s' humInt=%lus",
+       useSeparateHumMqtt() ? "(separate)" : config.topicHumidityIn, config.topicSetpointIn,
+       config.topicEnableIn, (unsigned long)(config.humidityMinIntervalMs / 1000U));
 
   mqttPublishDiscovery();
 
@@ -1141,9 +1489,73 @@ static bool mqttConnectIfNeeded() {
   return true;
 }
 
+static bool humMqttConnectIfNeeded(bool &attemptedConnect) {
+  if (!useSeparateHumMqtt()) return false;
+  if (humMqtt.connected()) return true;
+  if (!isWifiReady() || otaInProgress || attemptedConnect) return false;
+
+  uint32_t now = millis();
+  if (humMqttAttemptedOnce && (uint32_t)(now - humLastMqttAttemptMs) < humMqttBackoffMs) return false;
+
+  attemptedConnect = true;
+
+  humWifiClient.stop();
+  (void)humMqtt.connected();
+  wdtReset();
+
+  if (!connectTcpWithTimeout(humWifiClient, config.humMqttHost, config.humMqttPort)) {
+    humWifiClient.stop();
+    (void)humMqtt.connected();
+    logf(LOG_WARN, "[HUM-MQTT] TCP connect failed to %s:%u", config.humMqttHost, (unsigned)config.humMqttPort);
+    uint32_t nextBackoffMs = humMqttBackoffMs * 2U;
+    if (nextBackoffMs > MQTT_RECONNECT_MAX_MS) nextBackoffMs = MQTT_RECONNECT_MAX_MS;
+    humMqttBackoffMs = nextBackoffMs;
+    humLastMqttAttemptMs = millis();
+    humMqttAttemptedOnce = true;
+    return false;
+  }
+
+  humMqtt.setServer(config.humMqttHost, config.humMqttPort);
+
+  String clientId = deviceId() + "-hum";
+
+  bool ok;
+  if (strlen(config.humMqttUser) > 0) {
+    ok = humMqtt.connect(clientId.c_str(), config.humMqttUser, config.humMqttPass);
+  } else {
+    ok = humMqtt.connect(clientId.c_str());
+  }
+  wdtReset();
+
+  if (!ok) {
+    int st = humMqtt.state();
+    humWifiClient.stop();
+    (void)humMqtt.connected();
+    logf(LOG_WARN, "[HUM-MQTT] Connect failed rc=%d", st);
+    uint32_t nextBackoffMs = humMqttBackoffMs * 2U;
+    if (nextBackoffMs > MQTT_RECONNECT_MAX_MS) nextBackoffMs = MQTT_RECONNECT_MAX_MS;
+    humMqttBackoffMs = nextBackoffMs;
+    humLastMqttAttemptMs = millis();
+    humMqttAttemptedOnce = true;
+    return false;
+  }
+
+  humMqttBackoffMs = MQTT_RECONNECT_MIN_MS;
+  humMqttAttemptedOnce = false;
+  humMqttDisconnected = false;
+
+  humiditySamplesSinceMqttConnect = 0;
+
+  humMqtt.subscribe(config.topicHumidityIn);
+  logf(LOG_INFO, "[HUM-MQTT] Connected to %s:%u. sub hum='%s'", config.humMqttHost, (unsigned)config.humMqttPort, config.topicHumidityIn);
+
+  mqttPublishState(true);
+  return true;
+}
+
 static void controlLoopTick() {
-  // Without MQTT, we cannot receive external humidity reliably -> safe OFF
-  if (!mqtt.connected()) {
+  // Without humidity MQTT source, we cannot receive external humidity reliably -> safe OFF
+  if (!isHumiditySourceConnected()) {
     if (relayOn) relayWrite(false);
     return;
   }
@@ -1217,8 +1629,35 @@ void setup() {
   pinMode(config.relayPin, OUTPUT);
   relayWrite(false);
 
-  logf(LOG_INFO, "Device: %s", deviceId().c_str());
+  logf(LOG_INFO, "Device: %s (reset=%s)", deviceId().c_str(), resetReasonStr(esp_reset_reason()));
   logf(LOG_INFO, "Relay pin: %d, inverted: %s", config.relayPin, config.relayInverted ? "yes" : "no");
+
+  wdtInit();
+
+  mqtt.setBufferSize(1024);
+  mqtt.setKeepAlive(MQTT_KEEPALIVE_SEC);
+  mqtt.setSocketTimeout(MQTT_SOCKET_TIMEOUT_SEC);
+  mqtt.setCallback(mqttCallback);
+
+  humMqtt.setBufferSize(512);
+  humMqtt.setKeepAlive(MQTT_KEEPALIVE_SEC);
+  humMqtt.setSocketTimeout(MQTT_SOCKET_TIMEOUT_SEC);
+  humMqtt.setCallback(humMqttCallback);
+
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  wifiClient.setTimeout(MQTT_SOCKET_TIMEOUT_SEC * 1000U);
+  wifiClient.setConnectionTimeout(MQTT_TCP_CONNECT_TIMEOUT_MS);
+  humWifiClient.setTimeout(MQTT_SOCKET_TIMEOUT_SEC * 1000U);
+  humWifiClient.setConnectionTimeout(MQTT_TCP_CONNECT_TIMEOUT_MS);
+#else
+  wifiClient.setTimeout(MQTT_SOCKET_TIMEOUT_SEC);
+  humWifiClient.setTimeout(MQTT_SOCKET_TIMEOUT_SEC);
+#endif
+
+  WiFi.persistent(false);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.onEvent(onWiFiEvent);
 
   bool staOk = connectWiFiSta();
   if (!staOk) {
@@ -1228,94 +1667,259 @@ void setup() {
 }
 
 void loop() {
-  static wl_status_t lastWifiStatus = WL_IDLE_STATUS;
+  wdtReset();
+  uint32_t now = millis();
+
+  static bool wasWifiReady = false;
   static bool lastMqttConnected = false;
+  static bool lastHumMqttConnected = false;
 
-  wl_status_t wifiStatus = WiFi.status();
-  if (lastWifiStatus == WL_CONNECTED && wifiStatus != WL_CONNECTED) {
-    // WiFi dropped -> external humidity likely stale; safe OFF
-    currentHumidity = NAN;
-    lastHumidityAcceptMs = 0;
-    lastHumiditySeenMs = 0;
-    humiditySamplesSinceMqttConnect = 0;
-    if (relayOn) relayWrite(false);
+  bool gotIp = false;
+  bool lostIp = false;
+  bool discEvt = false;
+  uint8_t discReason = 0;
+
+  if (evWifiGotIp) {
+    evWifiGotIp = false;
+    gotIp = true;
   }
-  lastWifiStatus = wifiStatus;
+  if (evWifiLostIp) {
+    evWifiLostIp = false;
+    lostIp = true;
+  }
+  if (evWifiDisconnected) {
+    discReason = evWifiDisconnectReason;
+    evWifiDisconnected = false;
+    discEvt = true;
+    lastWifiReason = discReason;
+  }
 
-  if (captivePortalActive) dns.processNextRequest();
+  if (discEvt) {
+    logf(LOG_WARN, "[WiFi] Disconnected event (reason=%u)", (unsigned)discReason);
+  }
+  if (lostIp) {
+    logWriteLine(LOG_WARN, "[WiFi] Lost IP event");
+  }
+
+  bool wifiReady = isWifiReady();
+
+  if ((wasWifiReady && !wifiReady) || lostIp || discEvt) {
+    if (wasWifiReady || mqtt.connected() || humMqtt.connected()) {
+      mqttHardDisconnect();
+    }
+    if (!wifiDown && !wifiReady) {
+      wifiDown = true;
+      wifiDownSinceMs = now;
+      lastWifiRecoverMs = now;
+      wifiRecoverAttempts = 0;
+    }
+  }
+
+  if (!wifiReady) {
+    if (!wifiDown) {
+      wifiDown = true;
+      wifiDownSinceMs = now;
+      lastWifiRecoverMs = now;
+      wifiRecoverAttempts = 0;
+    }
+
+    if (strlen(config.wifiSsid) > 0 && !otaInProgress) {
+      uint32_t downMs = (uint32_t)(now - wifiDownSinceMs);
+      if (downMs >= WIFI_REBOOT_OFFLINE_MS) {
+        bool allowReboot = !captivePortalActive ||
+                           (WiFi.softAPgetStationNum() == 0 && (uint32_t)(now - lastWebActivityMs) >= 300000U);
+        if (allowReboot) {
+          logWriteLine(LOG_ERROR, "[WiFi] Offline >= 10m -> rebooting");
+          relayWrite(false);
+          delay(100);
+          ESP.restart();
+        }
+      }
+
+      if (captivePortalActive) {
+        if ((uint32_t)(now - lastWifiRecoverMs) >= 30000U) {
+          lastWifiRecoverMs = now;
+          logWriteLine(LOG_INFO, "[WiFi] Captive portal active, retrying STA connect");
+          WiFi.disconnect(false, false);
+          WiFi.begin(config.wifiSsid, config.wifiPass);
+        }
+      } else {
+        if (downMs >= 15000U) {
+          if (wifiRecoverAttempts < 3) {
+            if ((uint32_t)(now - lastWifiRecoverMs) >= 15000U) {
+              wifiRecoverAttempts++;
+              lastWifiRecoverMs = now;
+              logf(LOG_WARN, "[WiFi] STA reconnect attempt %u", (unsigned)wifiRecoverAttempts);
+              WiFi.disconnect(false, false);
+              WiFi.begin(config.wifiSsid, config.wifiPass);
+            }
+          } else {
+            if ((uint32_t)(now - lastWifiRecoverMs) >= 30000U) {
+              if (wifiRecoverAttempts < 255) wifiRecoverAttempts++;
+              lastWifiRecoverMs = now;
+              wifiHardReset();
+            }
+          }
+        }
+      }
+    }
+  } else {
+    if (!wasWifiReady || gotIp) {
+      const bool wasDown = wifiDown;
+      wifiDown = false;
+      wifiRecoverAttempts = 0;
+      mqttAttemptedOnce = false;
+      mqttBackoffMs = MQTT_RECONNECT_MIN_MS;
+      humMqttAttemptedOnce = false;
+      humMqttBackoffMs = MQTT_RECONNECT_MIN_MS;
+
+      if (captivePortalActive) {
+        stopCaptivePortal();
+        WiFi.mode(WIFI_STA);
+        WiFi.setSleep(false);
+        netServicesNeedRestart = true;
+        logWriteLine(LOG_INFO, "[WiFi] STA recovered while AP active, returning to STA mode");
+      }
+
+      IPAddress curIp = WiFi.localIP();
+      if (wasDown || netServicesNeedRestart || curIp != lastKnownIp || !otaActive) {
+        webRestart();
+        setupOta(true);
+        netServicesNeedRestart = false;
+        lastKnownIp = curIp;
+        logf(LOG_INFO, "[WiFi] Ready, IP: %s (RSSI: %d)", curIp.toString().c_str(), WiFi.RSSI());
+      }
+    }
+  }
+  wasWifiReady = wifiReady;
+
+  if (captivePortalActive) {
+    dns.processNextRequest();
+  }
   web.handleClient();
 
-  if (wifiStatus == WL_CONNECTED) {
-    mqttConnectIfNeeded();
+  const bool sepHum = useSeparateHumMqtt();
+  if (wifiReady && !otaInProgress) {
+    bool attemptedConnect = false;
+    mqttConnectIfNeeded(attemptedConnect);
     mqtt.loop();
-    if (otaActive) ArduinoOTA.handle();
+    if (sepHum) {
+      humMqttConnectIfNeeded(attemptedConnect);
+      humMqtt.loop();
+    }
+  }
+  if (wifiReady && otaActive) {
+    ArduinoOTA.handle();
   }
 
   bool mqttConnected = mqtt.connected();
   if (lastMqttConnected && !mqttConnected) {
-    // MQTT dropped -> external humidity stale; safe OFF
-    currentHumidity = NAN;
-    lastHumidityAcceptMs = 0;
-    lastHumiditySeenMs = 0;
-    humiditySamplesSinceMqttConnect = 0;
-    if (relayOn) relayWrite(false);
+    primaryMqttHardDisconnect();
   }
   lastMqttConnected = mqttConnected;
 
-  if (wifiStatus == WL_CONNECTED) {
+  bool humMqttConnected = sepHum ? humMqtt.connected() : false;
+  if (lastHumMqttConnected && !humMqttConnected) {
+    humMqttHardDisconnect();
+    mqttPublishState(true);
+  }
+  lastHumMqttConnected = humMqttConnected;
+
+  const bool needPrimary = strlen(config.mqttHost) > 0;
+  if (wifiReady && needPrimary) {
     if (!mqttConnected) {
-      if (mqttDisconnectedSinceMs == 0) mqttDisconnectedSinceMs = millis();
+      if (!mqttDisconnected) {
+        mqttDisconnected = true;
+        mqttDisconnectedSinceMs = now;
+      }
     } else {
-      mqttDisconnectedSinceMs = 0;
+      mqttDisconnected = false;
     }
   } else {
-    mqttDisconnectedSinceMs = 0;
+    mqttDisconnected = false;
+  }
+
+  if (wifiReady && sepHum) {
+    if (!humMqttConnected) {
+      if (!humMqttDisconnected) {
+        humMqttDisconnected = true;
+        humMqttDisconnectedSinceMs = now;
+      }
+    } else {
+      humMqttDisconnected = false;
+    }
+  } else {
+    humMqttDisconnected = false;
   }
 
   static uint32_t lastControlMs = 0;
-  uint32_t now = millis();
-  if ((now - lastControlMs) >= 1000U) {
+  if ((uint32_t)(now - lastControlMs) >= 1000U) {
     lastControlMs = now;
     controlLoopTick();
 
     if (mqtt.connected()) {
-      String r = automationReason();
-      if (r != lastAutomationReason) {
+      const char *r = automationReason();
+      if (lastAutomationReason == nullptr || strcmp(r, lastAutomationReason) != 0) {
         lastAutomationReason = r;
-        mqtt.publish(topicOf("state/reason").c_str(), r.c_str(), true);
+        mqtt.publish(topicOf("state/reason").c_str(), r, true);
       }
+      mqttPublishState(false);
     }
 
-    if (mqtt.connected()) mqttPublishState(false);
+    // Zombie-WiFi recovery: only if ALL configured brokers are unreachable >= 180s
+    const bool anyConfigured = needPrimary || sepHum;
+    const bool anyConnected = (needPrimary && mqttConnected) || (sepHum && humMqttConnected);
+    const bool primaryDownLong = !needPrimary || (mqttDisconnected && (uint32_t)(now - mqttDisconnectedSinceMs) >= MQTT_WIFI_CYCLE_MS);
+    const bool humDownLong = !sepHum || (humMqttDisconnected && (uint32_t)(now - humMqttDisconnectedSinceMs) >= MQTT_WIFI_CYCLE_MS);
+    if (wifiReady && !otaInProgress && anyConfigured && !anyConnected && primaryDownLong && humDownLong &&
+        (uint32_t)(now - lastMqttWifiCycleMs) >= MQTT_WIFI_CYCLE_MS &&
+        (uint32_t)(now - lastWebActivityMs) >= 30000U) {
+      lastMqttWifiCycleMs = now;
+      logWriteLine(LOG_WARN, "[WATCHDOG] All MQTT brokers unreachable >=180s on active WiFi -> cycling WiFi");
+      wifiHardReset();
+    }
 
     // Anti-hang watchdog
-    if (wifiStatus == WL_CONNECTED && config.hangTimeoutSec > 0) {
+    if (wifiReady && config.hangTimeoutSec > 0) {
       uint32_t timeoutMs = config.hangTimeoutSec * 1000U;
       bool hang = false;
       const char *hangWhy = nullptr;
+      bool restartPrimary = false;
+      bool restartHum = false;
 
-      if (!mqtt.connected()) {
-        if (mqttDisconnectedSinceMs > 0 && (now - mqttDisconnectedSinceMs) > timeoutMs) {
-          hang = true;
-          hangWhy = "mqtt_disconnected";
-        }
-      } else {
-        if (lastHumiditySeenMs > 0 && (now - lastHumiditySeenMs) > timeoutMs) {
-          hang = true;
-          hangWhy = "no_humidity";
-        }
+      if (needPrimary && !mqtt.connected() && mqttDisconnected && (uint32_t)(now - mqttDisconnectedSinceMs) > timeoutMs) {
+        hang = true;
+        hangWhy = "mqtt_disconnected";
+        restartPrimary = true;
+      } else if (sepHum && !humMqtt.connected() && humMqttDisconnected && (uint32_t)(now - humMqttDisconnectedSinceMs) > timeoutMs) {
+        hang = true;
+        hangWhy = "hum_mqtt_disconnected";
+        restartHum = true;
+      } else if (isHumiditySourceConnected() && lastHumiditySeenMs > 0 && (uint32_t)(now - lastHumiditySeenMs) > timeoutMs) {
+        hang = true;
+        hangWhy = "no_humidity";
+        if (sepHum) restartHum = true;
+        else restartPrimary = true;
       }
 
-      if (hang && (lastHangActionMs == 0 || (now - lastHangActionMs) > timeoutMs)) {
+      if (hang && (lastHangActionMs == 0 || (uint32_t)(now - lastHangActionMs) > timeoutMs)) {
         lastHangActionMs = now;
         logf(LOG_WARN, "[WATCHDOG] Hang detected (%s), action=%u", hangWhy ? hangWhy : "unknown", (unsigned)config.hangAction);
         if (config.hangAction == 2) {
+          relayWrite(false);
           delay(50);
           ESP.restart();
         } else {
-          mqtt.disconnect();
-          lastMqttAttemptMs = 0;
-          mqttBackoffMs = MQTT_RECONNECT_MIN_MS;
+          if (restartPrimary) {
+            primaryMqttHardDisconnect();
+            mqttAttemptedOnce = false;
+            mqttBackoffMs = MQTT_RECONNECT_MIN_MS;
+          }
+          if (restartHum) {
+            humMqttHardDisconnect();
+            humMqttAttemptedOnce = false;
+            humMqttBackoffMs = MQTT_RECONNECT_MIN_MS;
+          }
         }
       }
     }
